@@ -1,0 +1,312 @@
+-- Floating island OSC, drawn in logical pixels
+local ass=require 'mp.assdraw'
+local utils=require 'mp.utils'
+local fmt, min,max=string.format,math.min,math.max
+local get,num,bool=mp.get_property,mp.get_property_number,mp.get_property_bool
+local overlay=mp.create_osd_overlay('ass-events')
+local hot,white,muted='2B6AFF','F1F6F8','D6DCE2'
+local X,Y,W,H,S,mx,my,A,buttons,drag,active,menu,thumb,preview
+local last=mp.get_time()
+local function clamp(x,a,b) return max(a,min(x,b)) end
+local function time(t)
+ t=math.floor(max(t,0))
+ return (t>=3600 and fmt('%d:',math.floor(t/3600)) or '')..fmt('%02d:%02d',math.floor(t/60)%60,t%60)
+end
+local function inside(x,y,w,h) return mx>=x and mx<=x+w and my>=y and my<=y+h end
+local function style(x,y,c,alpha,extra,an)
+ A:new_event(); A:pos(x,y)
+ A:append(fmt('{\\an%d\\bord0\\shad0\\1c&H%s&\\alpha&H%02X&%s}',an or 7,c or white,alpha or 0,extra or ''))
+end
+local function box(x,y,w,h,r,c,a,blur)
+ if w<=0 or h<=0 then return end
+ style(x,y,c,a,blur and '\\blur'..blur)
+ A:draw_start(); A:round_rect_cw(0,0,w,h,min(r,w/2,h/2)); A:draw_stop()
+end
+local function dot(x,y,r,c,a) box(x-r,y-r,r*2,r*2,r,c,a) end
+local function label(x,y,str,sz,c,align,bold)
+ -- Snap both the anchor and the font em to the output pixel grid.
+ local scale=S or 1
+ local function snap(v) return math.floor(v*scale+0.5)/scale end
+ local zh=tostring(str):find('[\228-\233]')
+ local font=zh and 'Microsoft YaHei UI' or (sz<=8 and 'Segoe UI' or 'Segoe UI Semibold')
+ local weight=zh and (bold and 700 or 400) or (sz<=8 and 700 or 400)
+ local size=snap(sz<=8 and 11 or (sz+1)*1.34)
+ style(snap(x),snap(y),c,0,fmt('\\fn%s\\fs%.3f\\b%d\\blur0\\be0',font,size,weight),align or 5)
+ A:append(mp.command_native({'escape-ass',tostring(str)}) or '')
+end
+local function poly(x,y,points,c)
+ style(x,y,c); A:draw_start()
+ for i=1,#points,2 do
+  if i==1 then A:move_to(points[i],points[i+1]) else A:line_to(points[i],points[i+1]) end
+ end
+ A:draw_stop()
+end
+local function line(x,y,u,v,w,c)
+ local dx,dy=u-x,v-y
+ local r=w/2/math.sqrt(dx*dx+dy*dy)
+ local a,b=dy*r,-dx*r
+ poly(x,y,{a,b,dx+a,dy+b,dx-a,dy-b,-a,-b},c)
+end
+local function icon(id,x,y)
+ local function L(a,b,c,d) line(x+a,y+b,x+c,y+d,1.65,white) end
+ if id=='play' then
+  if bool('pause') then poly(x,y,{-5,-8,8,0,-5,8},'09101C')
+  else for _,i in ipairs({-6,2}) do box(x+i,y-7,4,14,1,'09101C') end end
+ elseif id=='prev' or id=='next' then
+  local d=id=='next' and 1 or -1
+  poly(x,y,{-6*d,-7,4*d,0,-6*d,7}); L(6*d,-7,6*d,7)
+ elseif id=='rew' or id=='fwd' then
+  local d=id=='rew' and 1 or -1
+  local p={}
+  for i=0,32 do local t=math.rad(202+i*310/32)
+   p[#p+1]=9*math.cos(t)*d; p[#p+1]=9*math.sin(t)
+  end
+  for i=32,0,-1 do local t=math.rad(202+i*310/32)
+   p[#p+1]=7.4*math.cos(t)*d; p[#p+1]=7.4*math.sin(t)
+  end
+  poly(x,y,p);L(-8*d,-8,-8*d,-2.6);L(-8*d,-3,-3*d,-3)
+  label(x,y+0.5,'10',8,white,5,true)
+ elseif id=='mute' then
+  L(-8,-3,-4,-3); L(-4,-3,0,-6.5);L(0,-7,0,7)
+  L(-8,-3,-8,3);L(-8,3,-4,3);L(-4,3,0,6.5)
+  if bool('mute') or num('volume',0)==0 then L(4,-2,9,3);L(4,3,9,-2)
+  else for i=1,2 do local n=i*2.7;local a=i*3
+   L(a,-n,a+n*.42,0); L(a+n*.42,0,a,n)
+  end end
+ elseif id=='cc' then
+  box(x-9,y-6.6,18,13.2,2.3,white);box(x-7.5,y-5.1,15,10.2,1,'202226')
+  L(-5,-1,-1,-1);L(1,-1,5,-1);L(-5,2,-3,2);L(-1,2,5,2)
+ elseif id=='list' then
+  L(-7,-5,7,-5);L(-7,0,7,0);L(0,5,7,5);poly(x,y,{-7,2,-3,5,-7,8})
+ elseif id=='full' then
+  local a,b=7,2
+  if bool('fullscreen') then a,b=b,a end
+  for _,i in ipairs({-1,1}) do for _,j in ipairs({-1,1}) do
+   L(a*i,(a+.1)*j,a*i,b*j);L((a+.7)*i,a*j,b*i,a*j)
+  end end
+ elseif id=='speed' then
+  local s=num('speed',1);label(x,y,(s==1 and '1.0' or tostring(s))..'×',13,white,5,true)
+ end
+end
+local function clear()
+ if preview then mp.commandv('script-message-to','thumbfast','clear');preview=nil end
+end
+mp.register_script_message('thumbfast-info',function(s) thumb=utils.parse_json(s) end)
+local function hit(id,x,y,w,h,action)
+ local pad=id=='seek' and 7 or 0
+ local v={id=id,x=x,y=y,w=w,h=h,action=action,pad=pad}
+ buttons[#buttons+1]=v
+ return inside(x-pad,y,w+pad*2,h)
+end
+local function hovered()
+ for i=#buttons,1,-1 do local b=buttons[i]
+  if inside(b.x-b.pad,b.y,b.w+2*b.pad,b.h) then return b end
+ end
+end
+local function close()
+ menu=nil;mp.remove_key_binding('island-close');last=mp.get_time()
+end
+local function open(id)
+ if menu and menu.id==id then close();return end
+ local items,selected={},1
+ local function add(s,v,on)
+  items[#items+1]={text=s,value=v,on=on}; if on then selected=#items end
+ end
+ if id=='speed' then
+  for _,v in ipairs({0.5,0.75,1,1.25,1.5,2}) do add(v..'×',v,num('speed')==v) end
+ elseif id=='cc' then
+  add('关闭字幕','no',not bool('sub-visibility') or get('sid')=='no')
+  for _,t in ipairs(mp.get_property_native('track-list',{})) do
+   if t.type=='sub' then add(t.id..'  '..(t.title or t.lang or '字幕'),t.id,t.selected and bool('sub-visibility')) end
+  end
+ else
+  for i,t in ipairs(mp.get_property_native('playlist',{})) do
+   local name=t.title or (not t.filename:find('://',1,true) and utils.split_path and select(2,utils.split_path(t.filename))) or '视频'
+   add(i..'  '..name,i-1,t.current)
+  end
+ end
+ menu={id=id,items=items,offset=max(0,selected-3)}
+ mp.add_forced_key_binding('ESC','island-close',close)
+end
+local function choose(item)
+ local id=menu.id; close()
+ if id=='speed' then mp.set_property_number('speed',item.value)
+ elseif id=='cc' then mp.set_property('sid',tostring(item.value)); mp.set_property_bool('sub-visibility',item.value~='no')
+ else mp.commandv('playlist-play-index',item.value) end
+end
+local function popup()
+ local total=#menu.items
+ local rows=min(8,total,max(1,math.floor((Y-65)/34)))
+ local w=min(W,menu.id=='speed' and 185 or 300)
+ local x,y=X+W-w,Y-60-rows*34
+ menu.offset=clamp(menu.offset,0,total-rows)
+ box(x,y,w,50+rows*34,17,'1E2024',9)
+ hit('panel',x,y,w,50+rows*34)
+ label(x+17,y+21,({cc='字幕',list='播放列表',speed='播放速度'})[menu.id],14,white,4,true)
+ if total>rows then label(x+w-16,y+21,(menu.offset+1)..'–'..(menu.offset+rows)..' / '..total,12,muted,6) end
+ for i=1,rows do
+  local item=menu.items[menu.offset+i]
+  local top=y+41+(i-1)*34
+  if hit('option',x+7,top,w-14,33,function() choose(item) end) then box(x+7,top,w-14,33,9,white,232) end
+  local s=item.text:gsub('[%c]',' ');local len=0
+  for j,ch in s:gmatch('()([%z\1-\127\194-\244][\128-\191]*)') do
+   len=len+(#ch>1 and 17 or 9)
+   if len>w-50 then s=s:sub(1,j-1)..'…';break end
+  end
+  label(x+17,top+16,s,13,item.on and hot or white,4)
+ end
+end
+local function cursor()
+ local x,y=mp.get_mouse_pos();mx=x/S;my=y/S
+end
+local function area(x,y,w,h)
+ mp.set_mouse_area(math.floor(x*S),math.floor(y*S),math.ceil((x+w)*S),math.ceil((y+h)*S),'island-bar')
+end
+local function hide()
+ if active then mp.disable_key_bindings('island-bar');overlay:remove();overlay.data='';active=false;clear() end
+end
+local grow,prevtime=0,mp.get_time()
+local function draw()
+ local w,h=mp.get_osd_size()
+ if bool('idle-active') then hide();return end
+ if w<10 or h<10 then return end
+ S=clamp(num('display-hidpi-scale',1),1,1.5)
+ S=min(S,w/380,h/230)
+ local sw,sh=math.floor(w/S+.5),math.floor(h/S+.5)
+ W=min(960,sw-32); X=math.floor((sw-W)/2)
+ local narrow=W<615
+ H=narrow and 116 or 82
+ Y=sh-H-24
+ cursor()
+ if not (drag or menu or bool('pause') or inside(X,Y,W,H)) and mp.get_time()-last>2.8 then hide();return end
+ A=ass.ass_new(); buttons={}
+ local mid=X+W/2
+ local dur=num('duration',0);local now=num('time-pos',0)
+ local sx,sy,sl=X+28,Y+16,W-56
+ local pos=dur>0 and clamp(now/dur,0,1) or 0
+ if drag and drag.id=='seek' then pos=clamp((mx-sx)/sl,0,1);now=pos*dur end
+ -- The rail endpoints are knob centers, including when fully scrubbed.
+ local corner=narrow and 17 or 20
+ box(X,Y+5,W,H,corner,'090E14',180,10)
+ box(X,Y,W,H,corner,'202226',22)
+ local over=hit('seek',sx,sy-11,sl,22) or (drag and drag.id=='seek')
+ local tick=mp.get_time()
+ grow=grow+clamp((over and 1 or 0)-grow,-min(.4,(tick-prevtime)*10),min(.4,(tick-prevtime)*10))
+ prevtime=tick
+ local knob=sx+sl*pos
+ local rail=math.max(2,math.floor(4*S+.5))/S
+ local cap=rail/2
+ box(sx-cap,sy-cap,sl+rail,rail,cap,white,194)
+ box(sx-cap,sy-cap,knob-sx+rail,rail,cap,hot)
+ dot(knob,sy,5+grow,hot)
+ local cy=Y+49
+ local function button(id,x,y)
+  local play=id=='play'
+  local r=play and 21 or id=='speed' and 22 or 18
+  local hover=hit(id,x-r,y-19,2*r,38)
+  if play then dot(x,y,21,hover and '5289FF' or hot)
+  elseif hover or (menu and menu.id==id) then box(x-r,y-18,2*r,36,18,white,231) end
+  icon(id,x,y)
+ end
+ for i,k in ipairs({'prev','rew','play','fwd','next'}) do button(k,mid+({-95,-51,0,51,95})[i],cy) end
+ if narrow then cy=Y+90 end
+ local small=W<805
+ local right=X+W-(small and 22 or 34)
+ local gap=small and 40 or 46
+ for i,k in ipairs({'full','list','speed','cc'}) do button(k,right-gap*(i-1),cy) end
+ local left=X+(small and 22 or 34)
+ button('mute',left,cy)
+ local tx=left+22
+ local vl=W>=805 and 67 or W>=710 and 44 or narrow and W>=470 and 42 or 0
+ if vl>0 then
+  local vol=bool('mute') and 0 or clamp(num('volume',0)/100,0,1)
+  hit('vol',tx,cy-12,vl,24)
+  box(tx,cy-1.5,vl,3,1.5,white,195);box(tx,cy-1.5,vl*vol,3,1.5,'DFE6ED')
+  dot(tx+vol*vl,cy,5,'DFE6ED');tx=tx+vl+15
+ end
+ local stamp=time(now);local long=dur>=3600
+ local avail=(narrow and right-gap*3-19 or mid-117)-tx
+ local fs=math.min(13,avail/(long and 11.6 or 8.2))
+ if fs<10 then label(tx,cy,stamp,12,white,4)
+ else
+  label(tx,cy,stamp,fs,'FFFFFF',4)
+  label(tx+fs*(#stamp>5 and (#stamp==7 and 4.45 or 5.1) or 3.25),cy,'/  '..time(dur),fs,muted,4)
+ end
+ if over and dur>0 and not menu then
+  local sec=clamp((mx-sx)/sl,0,1)*dur
+  local px=clamp(mx,50,sw-50)
+  local tw=long and 94 or 68
+  box(px-tw/2,Y-36,tw,28,10,'212429',8);label(px,Y-22,time(sec),13,white)
+  if thumb and not thumb.disabled and (thumb.width or 0)>0 and Y*S>thumb.height+50*S then
+   local ax=math.floor(clamp(px*S-thumb.width/2,0,w-thumb.width))
+   local ay=math.floor((Y-42)*S-thumb.height)
+   local key=ax..':'..ay..':'..math.floor(sec*10)
+   if preview~=key then mp.commandv('script-message-to','thumbfast','thumb',sec,ax,ay);preview=key end
+  end
+ else clear() end
+ if menu then popup();area(0,0,sw,sh) else area(X,Y,W,H) end
+ if not active then mp.enable_key_bindings('island-bar');active=true end
+ local rx,ry=sw,sh
+ if overlay.res_x~=rx or overlay.res_y~=ry or overlay.data~=A.text or not overlay.id then
+  overlay.res_x=rx;overlay.res_y=ry;overlay.data=A.text;overlay:update()
+ end
+end
+local function control(id)
+ if id=='speed' or id=='cc' or id=='list' then open(id);return end
+ if menu then close() end
+ if id=='mute' then mp.commandv('cycle','mute')
+ elseif id=='play' then mp.commandv('cycle','pause')
+ elseif id=='full' then mp.commandv('cycle','fullscreen')
+ elseif id=='rew' or id=='fwd' then mp.commandv('seek',id=='rew' and -10 or 10,'relative+exact')
+ elseif id=='next' or id=='prev' then
+  local p=num('playlist-pos',0)+(id=='next' and 1 or -1)
+  if p<0 or p>=num('playlist-count',0) then mp.osd_message(p<0 and '已是第一集' or '已是最后一集')
+  else mp.commandv('playlist-'..id,'weak') end
+ end
+end
+local function adjust(finish)
+ if not drag then return end
+ local ratio=clamp((mx-drag.x)/drag.w,0,1)
+ if drag.id=='vol' then mp.set_property_bool('mute',false);mp.set_property_number('volume',math.floor(ratio*100+.5))
+ elseif drag.id=='seek' and finish and num('duration',0)>0 then mp.commandv('seek',ratio*100,'absolute-percent+exact') end
+end
+local function down()
+ if not active then return end
+ last=mp.get_time();cursor();drag=hovered()
+ if not drag then close() else adjust(false) end
+end
+local function up()
+ if not active then drag=nil;return end
+ cursor();last=mp.get_time()
+ local b=hovered()
+ if drag then
+  adjust(true)
+  if b and b.id==drag.id and (b.id~='option' or b.y==drag.y) then
+   if b.action then b.action() elseif b.id~='panel' then control(b.id) end
+  end
+ end
+ drag=nil;draw()
+end
+local function wheel(dir)
+ if menu then menu.offset=menu.offset-dir*2
+ else mp.commandv('add','volume',dir*2) end
+ last=mp.get_time();draw()
+end
+mp.set_key_bindings({{'mbtn_left',up,down},{'mbtn_left_dbl',function() end},
+ {'wheel_up',function() wheel(1) end},{'wheel_down',function() wheel(-1) end}},'island-bar','force')
+mp.set_key_bindings({{'mouse_move',function()
+ last=mp.get_time();if drag then cursor();adjust(false) end
+end},{'mouse_leave',function() drag=nil;clear();mx=-1;my=-1 end}},'island-move','force')
+mp.enable_key_bindings('island-move','allow-vo-dragging+allow-hide-cursor')
+mp.observe_property('osd-dimensions','native',function(_,d)
+ if not d or not d.w or not d.h or d.w<10 or d.h<10 then return end
+ mp.set_mouse_area(0,0,d.w,d.h,'island-move')
+ if active then draw() end
+end)
+mp.observe_property('display-hidpi-scale','number',function() if active then draw() end end)
+mp.observe_property('fullscreen','bool',function() if active then draw() end end)
+mp.register_event('file-loaded',function() last=mp.get_time();drag=nil;close() end)
+mp.register_event('end-file',function() drag=nil;close();hide() end)
+mp.add_periodic_timer(1/30,function()
+ if active or mp.get_time()-last<3 or bool('pause') then draw() end
+end)
