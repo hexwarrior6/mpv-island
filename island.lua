@@ -6,7 +6,7 @@ local get,num,bool=mp.get_property,mp.get_property_number,mp.get_property_bool
 local overlay=mp.create_osd_overlay('ass-events')
 local hot,white,muted='2B6AFF','F1F6F8','D6DCE2'
 local X,Y,W,H,S,mx,my,A,buttons,drag,active,menu,thumb,preview
-local last=mp.get_time()
+local blockedUntil,awaySince,viewportW,viewportH=0,nil,nil,nil
 local function clamp(x,a,b) return max(a,min(x,b)) end
 local function time(t)
  t=math.floor(max(t,0))
@@ -76,6 +76,8 @@ local function icon(id,x,y)
  elseif id=='cc' then
   box(x-9,y-6.6,18,13.2,2.3,white);box(x-7.5,y-5.1,15,10.2,1,'202226')
   L(-5,-1,-1,-1);L(1,-1,5,-1);L(-5,2,-3,2);L(-1,2,5,2)
+ elseif id=='more' then
+  for i=-1,1 do dot(x+i*6,y,1.75,white) end
  elseif id=='list' then
   L(-7,-5,7,-5);L(-7,0,7,0);L(0,5,7,5);poly(x,y,{-7,2,-3,5,-7,8})
  elseif id=='full' then
@@ -104,15 +106,21 @@ local function hovered()
  end
 end
 local function close()
- menu=nil;mp.remove_key_binding('island-close');last=mp.get_time()
+ menu=nil;mp.remove_key_binding('island-close')
 end
+local control
 local function open(id)
  if menu and menu.id==id then close();return end
  local items,selected={},1
  local function add(s,v,on)
   items[#items+1]={text=s,value=v,on=on}; if on then selected=#items end
  end
- if id=='speed' then
+ if id=='more' then
+  add('字幕','cc');add('播放速度','speed');add('播放列表','list')
+  add('上一项','prev');add('下一项','next')
+  if W<340 then add('后退 10 秒','rew');add('前进 10 秒','fwd') end
+  if W<228 then add('静音切换','mute') end
+ elseif id=='speed' then
   for _,v in ipairs({0.5,0.75,1,1.25,1.5,2}) do add(v..'×',v,num('speed')==v) end
  elseif id=='cc' then
   add('关闭字幕','no',not bool('sub-visibility') or get('sid')=='no')
@@ -125,24 +133,51 @@ local function open(id)
    add(i..'  '..name,i-1,t.current)
   end
  end
- menu={id=id,items=items,offset=max(0,selected-3)}
+ menu={id=id,items=items,tiny=W<340,mini=W<228,offset=max(0,selected-3)}
  mp.add_forced_key_binding('ESC','island-close',close)
 end
 local function choose(item)
  local id=menu.id; close()
- if id=='speed' then mp.set_property_number('speed',item.value)
+ if id=='more' then control(item.value)
+ elseif id=='speed' then mp.set_property_number('speed',item.value)
  elseif id=='cc' then mp.set_property('sid',tostring(item.value)); mp.set_property_bool('sub-visibility',item.value~='no')
  else mp.commandv('playlist-play-index',item.value) end
 end
 local function popup()
  local total=#menu.items
- local rows=min(8,total,max(1,math.floor((Y-65)/34)))
- local w=min(W,menu.id=='speed' and 185 or 300)
- local x,y=X+W-w,Y-60-rows*34
+ -- Fit every overflow action above the bar in short windows.
+ if menu.id=='more' and Y>=78 and Y<235 and W>=228 then
+  local cols=total>5 and 4 or 3
+  local width=min(W,cols*92+12)
+  local cell=(width-12)/cols
+  local left=X+W-width
+  local rowh=32
+  if rowh>=20 then
+   local top=Y-rowh*2-12
+   box(left,top,width,2*rowh+6,14,'1E2024',6)
+   hit('panel',left,top,width,2*rowh+6)
+   for i,item in ipairs(menu.items) do
+    local row=i<=3 and 0 or 1
+    local n=row==0 and 3 or total-3
+    local px=left+6+(i-1-row*3+(cols-n)/2)*cell
+    local py=top+3+row*rowh
+    if hit('option',px,py,cell-1,rowh-1,function() choose(item) end) then
+     box(px,py,cell-1,rowh-1,9,white,230)
+    end
+    local title=({speed='倍速',list='列表',prev='上一项',next='下一项',rew='退 10s',fwd='进 10s'})[item.value] or item.text
+    label(px+cell/2,py+rowh/2,title,13,white)
+   end
+   return
+  end
+ end
+ local room=Y>=99 and Y or Y+H
+ local rows=min(8,total,max(1,math.floor((room-65)/34)))
+ local w=min(W,(menu.id=='speed' or menu.id=='more') and 196 or 300)
+ local x,y=X+W-w,max(0,room-60-rows*34)
  menu.offset=clamp(menu.offset,0,total-rows)
  box(x,y,w,50+rows*34,17,'1E2024',9)
  hit('panel',x,y,w,50+rows*34)
- label(x+17,y+21,({cc='字幕',list='播放列表',speed='播放速度'})[menu.id],14,white,4,true)
+ label(x+17,y+21,({more='更多',cc='字幕',list='播放列表',speed='播放速度'})[menu.id],14,white,4,true)
  if total>rows then label(x+w-16,y+21,(menu.offset+1)..'–'..(menu.offset+rows)..' / '..total,12,muted,6) end
  for i=1,rows do
   local item=menu.items[menu.offset+i]
@@ -154,6 +189,7 @@ local function popup()
    if len>w-50 then s=s:sub(1,j-1)..'…';break end
   end
   label(x+17,top+16,s,13,item.on and hot or white,4)
+  if menu.id=='more' and i+menu.offset<=3 then label(x+w-22,top+16,'›',16,muted) end
  end
 end
 local function cursor()
@@ -166,19 +202,53 @@ local function hide()
  if active then mp.disable_key_bindings('island-bar');overlay:remove();overlay.data='';active=false;clear() end
 end
 local grow,prevtime=0,mp.get_time()
+-- Fixed logical sizes. Only a change of monitor DPI scales the controls.
+local widths={960,800,640,544,448,340,288,228,168,144}
+local function fit(sw)
+ for _,width in ipairs(widths) do
+  if sw>=width+(width<228 and 0 or width==228 and 8 or 32) then return width end
+ end
+end
+local function dismiss()
+ drag=nil
+ if menu then close() end
+ awaySince=nil
+ hide()
+end
+local function resizing()
+ blockedUntil=mp.get_time()+0.22
+ dismiss()
+end
 local function draw()
  local w,h=mp.get_osd_size()
- if bool('idle-active') then hide();return end
- if w<10 or h<10 then return end
+ if w~=viewportW or h~=viewportH then resizing();return end
+ if mp.get_time()<blockedUntil or bool('idle-active') then hide();return end
+ if w<10 or h<10 then hide();return end
  S=clamp(num('display-hidpi-scale',1),1,1.5)
- S=min(S,w/380,h/230)
  local sw,sh=math.floor(w/S+.5),math.floor(h/S+.5)
- W=min(960,sw-32); X=math.floor((sw-W)/2)
+ local width=fit(sw)
+ if not width or sh<82 then
+  if menu then close() end
+  drag=nil;hide();return
+ end
+ if width~=W or (active and (overlay.res_x~=sw or overlay.res_y~=sh)) then drag=nil end
+ W=width; X=math.floor((sw-W)/2)
  local narrow=W<615
- H=narrow and 116 or 82
- Y=sh-H-24
+ H=82
+ Y=max(0,sh-H-clamp(sh-168,8,24))
+ if menu and menu.id=='more' and (not narrow or menu.tiny~=(W<340) or menu.mini~=(W<228)) then close() end
  cursor()
- if not (drag or menu or bool('pause') or inside(X,Y,W,H)) and mp.get_time()-last>2.8 then hide();return end
+ -- Only the bottom strip can wake the controls. Keep a little extra
+ -- room above the seek bar while it is already visible.
+ local zone=active and 12 or 0
+ local near=inside(X,Y-zone,W,sh-Y+zone)
+ if drag or menu or near then
+  awaySince=nil
+ else
+  if not active then return end
+  awaySince=awaySince or mp.get_time()
+  if mp.get_time()-awaySince>=0.18 then hide();return end
+ end
  A=ass.ass_new(); buttons={}
  local mid=X+W/2
  local dur=num('duration',0);local now=num('time-pos',0)
@@ -186,7 +256,7 @@ local function draw()
  local pos=dur>0 and clamp(now/dur,0,1) or 0
  if drag and drag.id=='seek' then pos=clamp((mx-sx)/sl,0,1);now=pos*dur end
  -- The rail endpoints are knob centers, including when fully scrubbed.
- local corner=narrow and 17 or 20
+ local corner=20
  box(X,Y+5,W,H,corner,'090E14',180,10)
  box(X,Y,W,H,corner,'202226',22)
  local over=hit('seek',sx,sy-11,sl,22) or (drag and drag.id=='seek')
@@ -208,16 +278,25 @@ local function draw()
   elseif hover or (menu and menu.id==id) then box(x-r,y-18,2*r,36,18,white,231) end
   icon(id,x,y)
  end
- for i,k in ipairs({'prev','rew','play','fwd','next'}) do button(k,mid+({-95,-51,0,51,95})[i],cy) end
- if narrow then cy=Y+90 end
+ -- Keep one button row. Collapse secondary actions before shrinking targets.
  local small=W<805
- local right=X+W-(small and 22 or 34)
- local gap=small and 40 or 46
- for i,k in ipairs({'full','list','speed','cc'}) do button(k,right-gap*(i-1),cy) end
- local left=X+(small and 22 or 34)
- button('mute',left,cy)
+ local inset=W<228 and 23 or narrow and 28 or (small and 22 or 34)
+ local right=X+W-inset
+ local left=X+inset
+ if narrow then
+  button('play',mid,cy)
+  if W>=340 then
+   button('rew',mid-51,cy);button('fwd',mid+51,cy)
+  end
+  button('more',W<228 and left or right-44,cy);button('full',right,cy)
+ else
+  for i,k in ipairs({'prev','rew','play','fwd','next'}) do button(k,mid+({-95,-51,0,51,95})[i],cy) end
+  local gap=small and 40 or 46
+  for i,k in ipairs({'full','list','speed','cc'}) do button(k,right-gap*(i-1),cy) end
+ end
+ if W>=228 then button('mute',left,cy) end
  local tx=left+22
- local vl=W>=805 and 67 or W>=710 and 44 or narrow and W>=470 and 42 or 0
+ local vl=W>=800 and 67 or 0
  if vl>0 then
   local vol=bool('mute') and 0 or clamp(num('volume',0)/100,0,1)
   hit('vol',tx,cy-12,vl,24)
@@ -225,12 +304,15 @@ local function draw()
   dot(tx+vol*vl,cy,5,'DFE6ED');tx=tx+vl+15
  end
  local stamp=time(now);local long=dur>=3600
- local avail=(narrow and right-gap*3-19 or mid-117)-tx
- local fs=math.min(13,avail/(long and 11.6 or 8.2))
- if fs<10 then label(tx,cy,stamp,12,white,4)
- else
+ local avail=mid-(narrow and (W<340 and 32 or 80) or 117)-tx
+ -- Never squeeze text. Drop the total, then the elapsed time.
+ local fs=13
+ local fullWidth=long and (dur>=36000 and 158 or 139) or 94
+ if W>=228 and avail>=(long and (dur>=36000 and 70 or 62) or 44) then
   label(tx,cy,stamp,fs,'FFFFFF',4)
-  label(tx+fs*(#stamp>5 and (#stamp==7 and 4.45 or 5.1) or 3.25),cy,'/  '..time(dur),fs,muted,4)
+  if avail>=fullWidth then
+   label(tx+fs*(#stamp>5 and (#stamp==7 and 4.45 or 5.1) or 3.25),cy,'/  '..time(dur),fs,muted,4)
+  end
  end
  if over and dur>0 and not menu then
   local sec=clamp((mx-sx)/sl,0,1)*dur
@@ -244,19 +326,21 @@ local function draw()
    if preview~=key then mp.commandv('script-message-to','thumbfast','thumb',sec,ax,ay);preview=key end
   end
  else clear() end
- if menu then popup();area(0,0,sw,sh) else area(X,Y,W,H) end
+ if menu then
+  if Y<99 and (menu.id~='more' or Y<78 or W<228) then A=ass.ass_new();buttons={} end
+  popup();area(0,0,sw,sh) else area(X,Y,W,H) end
  if not active then mp.enable_key_bindings('island-bar');active=true end
  local rx,ry=sw,sh
  if overlay.res_x~=rx or overlay.res_y~=ry or overlay.data~=A.text or not overlay.id then
   overlay.res_x=rx;overlay.res_y=ry;overlay.data=A.text;overlay:update()
  end
 end
-local function control(id)
- if id=='speed' or id=='cc' or id=='list' then open(id);return end
+control=function(id)
+ if id=='speed' or id=='cc' or id=='list' or id=='more' then open(id);return end
  if menu then close() end
  if id=='mute' then mp.commandv('cycle','mute')
  elseif id=='play' then mp.commandv('cycle','pause')
- elseif id=='full' then mp.commandv('cycle','fullscreen')
+ elseif id=='full' then resizing();mp.commandv('cycle','fullscreen')
  elseif id=='rew' or id=='fwd' then mp.commandv('seek',id=='rew' and -10 or 10,'relative+exact')
  elseif id=='next' or id=='prev' then
   local p=num('playlist-pos',0)+(id=='next' and 1 or -1)
@@ -272,41 +356,51 @@ local function adjust(finish)
 end
 local function down()
  if not active then return end
- last=mp.get_time();cursor();drag=hovered()
+ cursor();drag=hovered()
  if not drag then close() else adjust(false) end
 end
 local function up()
  if not active then drag=nil;return end
- cursor();last=mp.get_time()
+ cursor()
  local b=hovered()
  if drag then
   adjust(true)
-  if b and b.id==drag.id and (b.id~='option' or b.y==drag.y) then
+  if b and b.id==drag.id and (b.id~='option' or (b.y==drag.y and b.x==drag.x)) then
    if b.action then b.action() elseif b.id~='panel' then control(b.id) end
   end
  end
  drag=nil;draw()
 end
 local function wheel(dir)
- if menu then menu.offset=menu.offset-dir*2
+ if menu then menu.offset=menu.offset-dir
  else mp.commandv('add','volume',dir*2) end
- last=mp.get_time();draw()
+ draw()
 end
 mp.set_key_bindings({{'mbtn_left',up,down},{'mbtn_left_dbl',function() end},
  {'wheel_up',function() wheel(1) end},{'wheel_down',function() wheel(-1) end}},'island-bar','force')
-mp.set_key_bindings({{'mouse_move',function()
- last=mp.get_time();if drag then cursor();adjust(false) end
-end},{'mouse_leave',function() drag=nil;clear();mx=-1;my=-1 end}},'island-move','force')
+local function moved()
+ if mp.get_time()<blockedUntil then return end
+ if drag then cursor();adjust(false) end
+ if not active then
+  local _,y=mp.get_mouse_pos()
+  if viewportH and y>=viewportH-160 then draw() end
+ end
+end
+mp.set_key_bindings({{'mouse_move',moved},{'mouse_leave',dismiss}},'island-move','force')
 mp.enable_key_bindings('island-move','allow-vo-dragging+allow-hide-cursor')
-mp.observe_property('osd-dimensions','native',function(_,d)
- if not d or not d.w or not d.h or d.w<10 or d.h<10 then return end
+local function dimensions(_,d)
+ if not d or not d.w or not d.h then dismiss();return end
+ if d.w==viewportW and d.h==viewportH then return end
+ viewportW,viewportH=d.w,d.h
+ resizing()
  mp.set_mouse_area(0,0,d.w,d.h,'island-move')
- if active then draw() end
-end)
-mp.observe_property('display-hidpi-scale','number',function() if active then draw() end end)
-mp.observe_property('fullscreen','bool',function() if active then draw() end end)
-mp.register_event('file-loaded',function() last=mp.get_time();drag=nil;close() end)
-mp.register_event('end-file',function() drag=nil;close();hide() end)
+end
+mp.observe_property('osd-dimensions','native',dimensions)
+mp.observe_property('display-hidpi-scale','number',resizing)
+mp.observe_property('fullscreen','bool',resizing)
+mp.observe_property('window-maximized','bool',resizing)
+mp.register_event('file-loaded',dismiss)
+mp.register_event('end-file',dismiss)
 mp.add_periodic_timer(1/30,function()
- if active or mp.get_time()-last<3 or bool('pause') then draw() end
+ if active then draw() end
 end)
