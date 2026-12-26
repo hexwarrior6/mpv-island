@@ -13,7 +13,34 @@ local function time(t)
  return (t>=3600 and fmt('%d:',math.floor(t/3600)) or '')..fmt('%02d:%02d',math.floor(t/60)%60,t%60)
 end
 local function inside(x,y,w,h) return mx>=x and mx<=x+w and my>=y and my<=y+h end
+-- The popup and its hit areas share one transform. Only the popup moves.
+local motion
+local function transform(x,y)
+ return x,y+motion.offset
+end
+local function phase(m)
+ local f=clamp((mp.get_time()-m.start)/m.duration,0,1)
+ if m.closing then return m.from*(1-f*f) end
+ return 1-(1-m.from)*(1-f)^3
+end
+local function begin_motion()
+ local p=phase(menu)
+ if p>=1 then return end
+ motion={offset=math.floor(5*(1-p)+.5),opacity=p}
+end
+local function button_origin(id)
+ local fallback
+ for _,b in ipairs(buttons or {}) do
+  if b.id==id then return b.x+b.w/2,b.y+b.h/2 end
+  if b.id=='more' then fallback=b end
+ end
+ return fallback and fallback.x+fallback.w/2 or X+W-36,Y+(H==64 and 39 or 49)
+end
 local function style(x,y,c,alpha,extra,an)
+ if motion then
+  x,y=transform(x,y)
+  alpha=math.floor(255-(255-(alpha or 0))*motion.opacity+.5)
+ end
  A:new_event(); A:pos(x,y)
  A:append(fmt('{\\an%d\\bord0\\shad0\\1c&H%s&\\alpha&H%02X&%s}',an or 7,c or white,alpha or 0,extra or ''))
 end
@@ -47,10 +74,13 @@ local function line(x,y,u,v,w,c)
  local a,b=dy*r,-dx*r
  poly(x,y,{a,b,dx+a,dy+b,dx-a,dy-b,-a,-b},c)
 end
-local function icon(id,x,y)
+local function icon(id,x,y,compact)
  local function L(a,b,c,d) line(x+a,y+b,x+c,y+d,1.65,white) end
  if id=='play' then
-  if bool('pause') then poly(x,y,{-5,-8,8,0,-5,8},'09101C')
+  if compact then
+   if bool('pause') then poly(x,y,{-3.75,-6.25,6.25,0,-3.75,6.25},'09101C')
+   else for _,i in ipairs({-4.5,1.5}) do box(x+i,y-5.5,3,11,0.8,'09101C') end end
+  elseif bool('pause') then poly(x,y,{-5,-8,8,0,-5,8},'09101C')
   else for _,i in ipairs({-6,2}) do box(x+i,y-7,4,14,1,'09101C') end end
  elseif id=='prev' or id=='next' then
   local d=id=='next' and 1 or -1
@@ -94,9 +124,12 @@ local function clear()
  if preview then mp.commandv('script-message-to','thumbfast','clear');preview=nil end
 end
 mp.register_script_message('thumbfast-info',function(s) thumb=utils.parse_json(s) end)
-local function hit(id,x,y,w,h,action)
+local function hit(id,x,y,w,h,action,item)
+ if motion then
+  x,y=transform(x,y)
+ end
  local pad=id=='seek' and 7 or 0
- local v={id=id,x=x,y=y,w=w,h=h,action=action,pad=pad}
+ local v={id=id,x=x,y=y,w=w,h=h,action=action,pad=pad,item=item}
  buttons[#buttons+1]=v
  return inside(x-pad,y,w+pad*2,h)
 end
@@ -105,12 +138,29 @@ local function hovered()
   if inside(b.x-b.pad,b.y,b.w+2*b.pad,b.h) then return b end
  end
 end
-local function close()
- menu=nil;mp.remove_key_binding('island-close')
+local function reset_menu()
+ menu=nil
+ for _,k in ipairs({'close','up','down','select'}) do mp.remove_key_binding('island-'..k) end
 end
-local control
+local function close(next_id)
+ if not menu then return end
+ menu.pending=next_id
+ if menu.closing then return end
+ local p=phase(menu)
+ menu.closing=true
+ menu.start,menu.from,menu.duration=mp.get_time(),p,max(.05,.105*p)
+end
+local control,choose
 local function open(id)
- if menu and menu.id==id then close();return end
+ if menu then
+  if menu.id~=id then close(id)
+  elseif menu.closing then
+   local p=phase(menu)
+   menu.closing,menu.pending=false,nil
+   menu.start,menu.from,menu.duration=mp.get_time(),p,max(.06,.145*(1-p))
+  else close() end
+  return
+ end
  local items,selected={},1
  local function add(s,v,on)
   items[#items+1]={text=s,value=v,on=on}; if on then selected=#items end
@@ -121,75 +171,120 @@ local function open(id)
   if W<340 then add('后退 10 秒','rew');add('前进 10 秒','fwd') end
   if W<228 then add('静音切换','mute') end
  elseif id=='speed' then
-  for _,v in ipairs({0.5,0.75,1,1.25,1.5,2}) do add(v..'×',v,num('speed')==v) end
+  for _,v in ipairs({0.5,0.75,1,1.25,1.5,2}) do add(v==1 and '正常速度' or v..'×',v,num('speed')==v) end
  elseif id=='cc' then
   add('关闭字幕','no',not bool('sub-visibility') or get('sid')=='no')
   for _,t in ipairs(mp.get_property_native('track-list',{})) do
-   if t.type=='sub' then add(t.id..'  '..(t.title or t.lang or '字幕'),t.id,t.selected and bool('sub-visibility')) end
+   if t.type=='sub' then add(t.title or t.lang or ('字幕 '..t.id),t.id,t.selected and bool('sub-visibility')) end
   end
  else
   for i,t in ipairs(mp.get_property_native('playlist',{})) do
    local name=t.title or (not t.filename:find('://',1,true) and utils.split_path and select(2,utils.split_path(t.filename))) or '视频'
-   add(i..'  '..name,i-1,t.current)
+   add(name=='视频' and ('视频 '..i) or name,i-1,t.current)
   end
  end
+ if #items==0 then add('当前视频',0,true) end
  menu={id=id,items=items,tiny=W<340,mini=W<228,offset=max(0,selected-3)}
- mp.add_forced_key_binding('ESC','island-close',close)
+ menu.ax,menu.ay=button_origin(id)
+ menu.start,menu.from,menu.duration=mp.get_time(),0,.145
+ local function step(delta)
+  if not menu or menu.closing or #menu.items==0 then return end
+  menu.focus=((menu.focus or selected)-1+delta)%#menu.items+1
+ end
+ mp.add_forced_key_binding('UP','island-up',function() step(-1) end,{repeatable=true})
+ mp.add_forced_key_binding('DOWN','island-down',function() step(1) end,{repeatable=true})
+ mp.add_forced_key_binding('ENTER','island-select',function()
+  if menu and menu.items[menu.focus or selected] then choose(menu.items[menu.focus or selected]) end
+ end)
+ mp.add_forced_key_binding('ESC','island-close',function() close() end)
 end
-local function choose(item)
+choose=function(item)
+ if not menu or menu.closing then return end
  local id=menu.id; close()
  if id=='more' then control(item.value)
  elseif id=='speed' then mp.set_property_number('speed',item.value)
  elseif id=='cc' then mp.set_property('sid',tostring(item.value)); mp.set_property_bool('sub-visibility',item.value~='no')
- else mp.commandv('playlist-play-index',item.value) end
+ elseif num('playlist-count',0)>0 then mp.commandv('playlist-play-index',item.value) end
+end
+local function panel(x,y,w,h)
+ box(x,y+4,w,h,9,'000000',144,7)
+ box(x,y,w,h,9,'454240',8)
+ box(x+1,y+1,w-2,h-2,8,'212020',0)
+ hit('panel',x,y,w,h)
+end
+local function fitted(s,width)
+ s=s:gsub('[%c]',' ')
+ local len=0
+ for j,ch in s:gmatch('()([%z\1-\127\194-\244][\128-\191]*)') do
+  len=len+(#ch>1 and 15 or ch:find('[MW]') and 12 or 8)
+  if len>width-12 then return s:sub(1,j-1)..'…' end
+ end
+ return s
+end
+local function menu_row(item,x,y,w,h)
+ local over=hit('option',x,y,w,h-1,function() choose(item) end,item)
+ if not menu.closing and ((menu.focus and menu.items[menu.focus]==item) or (not menu.focus and over)) then
+  box(x,y,w,h-1,4,white,drag and drag.item==item and 209 or 231)
+ end
 end
 local function popup()
- local total=#menu.items
- -- Fit every overflow action above the bar in short windows.
- if menu.id=='more' and Y>=78 and Y<235 and W>=228 then
+ local id,total=menu.id,#menu.items
+ local short=id=='more' and Y>=78 and Y<total*29+24 and W>=228
+ if short then
   local cols=total>5 and 4 or 3
-  local width=min(W,cols*92+12)
+  local width=min(W,cols*83+12)
   local cell=(width-12)/cols
-  local left=X+W-width
-  local rowh=32
-  if rowh>=20 then
-   local top=Y-rowh*2-12
-   box(left,top,width,2*rowh+6,14,'1E2024',6)
-   hit('panel',left,top,width,2*rowh+6)
-   for i,item in ipairs(menu.items) do
-    local row=i<=3 and 0 or 1
-    local n=row==0 and 3 or total-3
-    local px=left+6+(i-1-row*3+(cols-n)/2)*cell
-    local py=top+3+row*rowh
-    if hit('option',px,py,cell-1,rowh-1,function() choose(item) end) then
-     box(px,py,cell-1,rowh-1,9,white,230)
-    end
-    local title=({speed='倍速',list='列表',prev='上一项',next='下一项',rew='退 10s',fwd='进 10s'})[item.value] or item.text
-    label(px+cell/2,py+rowh/2,title,13,white)
-   end
-   return
+  local left=clamp(menu.ax-width/2,X,X+W-width)
+  local top=Y-76
+  panel(left,top,width,68)
+  for i,item in ipairs(menu.items) do
+   local row=i<=3 and 0 or 1
+   local n=row==0 and 3 or total-3
+   local px=left+6+(i-1-row*3+(cols-n)/2)*cell
+   local py=top+5+row*29
+   menu_row(item,px,py,cell-1,29)
+   local title=({speed='倍速',list='列表',prev='上一项',next='下一项',rew='退 10s',fwd='进 10s'})[item.value] or item.text
+   label(px+cell/2,py+14,title,13,white)
   end
+  return
  end
  local room=Y>=99 and Y or Y+H
- local rows=min(8,total,max(1,math.floor((room-65)/34)))
- local w=min(W,(menu.id=='speed' or menu.id=='more') and 196 or 300)
- local x,y=X+W-w,max(0,room-60-rows*34)
- menu.offset=clamp(menu.offset,0,total-rows)
- box(x,y,w,50+rows*34,17,'1E2024',9)
- hit('panel',x,y,w,50+rows*34)
- label(x+17,y+21,({more='更多',cc='字幕',list='播放列表',speed='播放速度'})[menu.id],14,white,4,true)
- if total>rows then label(x+w-16,y+21,(menu.offset+1)..'–'..(menu.offset+rows)..' / '..total,12,muted,6) end
+ local head=(id=='list' or id=='cc') and room>=128 and 31 or 0
+ local rows=min(9,total,max(1,math.floor((room-22-head)/29)))
+ local w=min(W,({speed=128,more=152,cc=224,list=296})[id])
+ local h=12+head+rows*29
+ local x=math.floor(clamp(menu.ax-w/2,X,X+W-w)+.5)
+ local y=max(0,room-h-8)
+ if menu.focus then menu.offset=clamp(menu.offset,menu.focus-rows,menu.focus-1) end
+ menu.offset=clamp(menu.offset,0,max(0,total-rows))
+ panel(x,y,w,h)
+ if head>0 then
+  label(x+15,y+18,id=='cc' and '字幕' or '播放列表',12,muted,4,true)
+  if total>rows and w>=170 then label(x+w-13,y+18,(menu.offset+1)..'–'..(menu.offset+rows)..' / '..total,11,muted,6) end
+  box(x+10,y+33,w-20,1,0.5,white,225)
+ end
  for i=1,rows do
-  local item=menu.items[menu.offset+i]
-  local top=y+41+(i-1)*34
-  if hit('option',x+7,top,w-14,33,function() choose(item) end) then box(x+7,top,w-14,33,9,white,232) end
-  local s=item.text:gsub('[%c]',' ');local len=0
-  for j,ch in s:gmatch('()([%z\1-\127\194-\244][\128-\191]*)') do
-   len=len+(#ch>1 and 17 or 9)
-   if len>w-50 then s=s:sub(1,j-1)..'…';break end
+  local index=menu.offset+i
+  local item=menu.items[index]
+  local top=y+head+6+(i-1)*29
+  local cy=top+14
+  local margin=id=='more' and 16 or 35
+  menu_row(item,x+5,top,w-10,29)
+  if item.on then
+   line(x+13,cy,x+17,cy+4,1.75,hot)
+   line(x+16.5,cy+4,x+24,cy-4,1.75,hot)
   end
-  label(x+17,top+16,s,13,item.on and hot or white,4)
-  if menu.id=='more' and i+menu.offset<=3 then label(x+w-22,top+16,'›',16,muted) end
+  if id=='more' and index==4 and i>1 then box(x+12,top-1,w-24,1,.5,white,223) end
+  if id=='more' and index<=3 then
+   line(x+w-21,cy-4,x+w-17,cy,1.4,muted)
+   line(x+w-17,cy,x+w-21,cy+4,1.4,muted)
+  end
+  label(x+margin,cy,fitted(item.text,w-margin-(id=='more' and 26 or 10)),13,item.on and 'FFFFFF' or 'E7E6E5',4)
+ end
+ if rows>0 and total>rows then
+  local travel=rows*29-4
+  local length=max(12,travel*rows/total)
+  box(x+w-5,y+head+8+(travel-length)*menu.offset/(total-rows),2,length,1,white,159)
  end
 end
 local function cursor()
@@ -211,7 +306,7 @@ local function fit(sw)
 end
 local function dismiss()
  drag=nil
- if menu then close() end
+ if menu then reset_menu() end
  awaySince=nil
  hide()
 end
@@ -228,15 +323,22 @@ local function draw()
  local sw,sh=math.floor(w/S+.5),math.floor(h/S+.5)
  local width=fit(sw)
  if not width or sh<82 then
-  if menu then close() end
+  if menu then reset_menu() end
   drag=nil;hide();return
  end
  if width~=W or (active and (overlay.res_x~=sw or overlay.res_y~=sh)) then drag=nil end
  W=width; X=math.floor((sw-W)/2)
  local narrow=W<615
- H=82
- Y=max(0,sh-H-clamp(sh-168,8,24))
- if menu and menu.id=='more' and (not narrow or menu.tiny~=(W<340) or menu.mini~=(W<228)) then close() end
+ -- Two fixed sizes in logical pixels, independent of the video aspect ratio.
+ local compact=sw<576 or sh<320
+ H=compact and 64 or 82
+ Y=max(0,sh-H-(compact and 12 or 24))
+ if menu and menu.id=='more' and (not narrow or menu.tiny~=(W<340) or menu.mini~=(W<228)) then reset_menu() end
+ if menu and menu.closing and phase(menu)<=0 then
+  local next_id=menu.pending
+  reset_menu()
+  if next_id then open(next_id) end
+ end
  cursor()
  -- Only the bottom strip can wake the controls. Keep a little extra
  -- room above the seek bar while it is already visible.
@@ -252,14 +354,15 @@ local function draw()
  A=ass.ass_new(); buttons={}
  local mid=X+W/2
  local dur=num('duration',0);local now=num('time-pos',0)
- local sx,sy,sl=X+28,Y+16,W-56
+ local sx,sy,sl=X+28,Y+(compact and 12 or 16),W-56
  local pos=dur>0 and clamp(now/dur,0,1) or 0
  if drag and drag.id=='seek' then pos=clamp((mx-sx)/sl,0,1);now=pos*dur end
  -- The rail endpoints are knob centers, including when fully scrubbed.
- local corner=20
+ local corner=compact and 16 or 20
  box(X,Y+5,W,H,corner,'090E14',180,10)
  box(X,Y,W,H,corner,'202226',22)
- local over=hit('seek',sx,sy-11,sl,22) or (drag and drag.id=='seek')
+ local seekPad=compact and 9 or 11
+ local over=hit('seek',sx,sy-seekPad,sl,2*seekPad) or (drag and drag.id=='seek')
  local tick=mp.get_time()
  grow=grow+clamp((over and 1 or 0)-grow,-min(.4,(tick-prevtime)*10),min(.4,(tick-prevtime)*10))
  prevtime=tick
@@ -269,14 +372,16 @@ local function draw()
  box(sx-cap,sy-cap,sl+rail,rail,cap,white,194)
  box(sx-cap,sy-cap,knob-sx+rail,rail,cap,hot)
  dot(knob,sy,5+grow,hot)
- local cy=Y+49
+ local cy=Y+(compact and 39 or 49)
  local function button(id,x,y)
   local play=id=='play'
-  local r=play and 21 or id=='speed' and 22 or 18
-  local hover=hit(id,x-r,y-19,2*r,38)
-  if play then dot(x,y,21,hover and '5289FF' or hot)
-  elseif hover or (menu and menu.id==id) then box(x-r,y-18,2*r,36,18,white,231) end
-  icon(id,x,y)
+  local radius=compact and 16 or 21
+  local half=compact and 17 or 19
+  local r=play and (compact and 18 or 21) or id=='speed' and 22 or 18
+  local hover=hit(id,x-r,y-half,2*r,2*half)
+  if play then dot(x,y,radius,hover and '5289FF' or hot)
+  elseif hover or (menu and menu.id==id) then box(x-r,y-half+1,2*r,2*half-2,half-1,white,231) end
+  icon(id,x,y,compact)
  end
  -- Keep one button row. Collapse secondary actions before shrinking targets.
  local small=W<805
@@ -328,7 +433,10 @@ local function draw()
  else clear() end
  if menu then
   if Y<99 and (menu.id~='more' or Y<78 or W<228) then A=ass.ass_new();buttons={} end
-  popup();area(0,0,sw,sh) else area(X,Y,W,H) end
+  begin_motion()
+  popup()
+  motion=nil
+  area(0,0,sw,sh) else area(X,Y,W,H) end
  if not active then mp.enable_key_bindings('island-bar');active=true end
  local rx,ry=sw,sh
  if overlay.res_x~=rx or overlay.res_y~=ry or overlay.data~=A.text or not overlay.id then
@@ -365,20 +473,21 @@ local function up()
  local b=hovered()
  if drag then
   adjust(true)
-  if b and b.id==drag.id and (b.id~='option' or (b.y==drag.y and b.x==drag.x)) then
+  if b and b.id==drag.id and (b.id~='option' or (b.item==drag.item and b.item~=nil)) then
    if b.action then b.action() elseif b.id~='panel' then control(b.id) end
   end
  end
  drag=nil;draw()
 end
 local function wheel(dir)
- if menu then menu.offset=menu.offset-dir
+ if menu then menu.focus=nil;menu.offset=menu.offset-dir
  else mp.commandv('add','volume',dir*2) end
  draw()
 end
 mp.set_key_bindings({{'mbtn_left',up,down},{'mbtn_left_dbl',function() end},
  {'wheel_up',function() wheel(1) end},{'wheel_down',function() wheel(-1) end}},'island-bar','force')
 local function moved()
+ if menu then menu.focus=nil end
  if mp.get_time()<blockedUntil then return end
  if drag then cursor();adjust(false) end
  if not active then
@@ -401,6 +510,8 @@ mp.observe_property('fullscreen','bool',resizing)
 mp.observe_property('window-maximized','bool',resizing)
 mp.register_event('file-loaded',dismiss)
 mp.register_event('end-file',dismiss)
-mp.add_periodic_timer(1/30,function()
+local refresh
+refresh=mp.add_periodic_timer(1/30,function()
  if active then draw() end
+ refresh.timeout=menu and (menu.closing or phase(menu)<1) and 1/60 or 1/30
 end)
