@@ -74,10 +74,23 @@ local function line(x,y,u,v,w,c)
  local a,b=dy*r,-dx*r
  poly(x,y,{a,b,dx+a,dy+b,dx-a,dy-b,-a,-b},c)
 end
+local music,cover=false,false
+local finished,outside=false,false
 local function icon(id,x,y,compact)
  local function L(a,b,c,d) line(x+a,y+b,x+c,y+d,1.65,white) end
  if id=='play' then
-  if compact then
+  if finished then
+   local k=compact and .8 or 1
+   local p={}
+   local function point(i,r)
+    local t=math.rad(-145+i*300/40)
+    p[#p+1]=k*r*math.cos(t);p[#p+1]=k*r*math.sin(t)
+   end
+   for i=0,40 do point(i,9.5) end
+   for i=40,0,-1 do point(i,7) end
+   poly(x,y,p,'09101C')
+   poly(x,y,{-10*k,-10*k,-10*k,-2*k,-2*k,-2*k},'09101C')
+  elseif compact then
    if bool('pause') then poly(x,y,{-3.75,-6.25,6.25,0,-3.75,6.25},'09101C')
    else for _,i in ipairs({-4.5,1.5}) do box(x+i,y-5.5,3,11,0.8,'09101C') end end
   elseif bool('pause') then poly(x,y,{-5,-8,8,0,-5,8},'09101C')
@@ -288,6 +301,7 @@ local function popup()
  end
 end
 local function cursor()
+ if (finished or music) and outside then mx,my=-1,-1;return end
  local x,y=mp.get_mouse_pos();mx=x/S;my=y/S
 end
 local function area(x,y,w,h)
@@ -310,9 +324,105 @@ local function dismiss()
  awaySince=nil
  hide()
 end
+
+local function leave()
+ outside=true
+ if finished or music then drag=nil;return end
+ dismiss()
+end
 local function resizing()
+ if finished or music then drag=nil;return end
  blockedUntil=mp.get_time()+0.22
  dismiss()
+end
+-- At EOF keep the last video seekable. "yes" still advances through a playlist.
+
+local function replay()
+ if not finished then return end
+ mp.commandv('seek',0,'absolute+exact')
+ mp.set_property_bool('pause',false)
+end
+local function finish_state(_,eof)
+ local done=eof and bool('pause') and bool('vo-configured') and not bool('seeking')
+ if not done then
+  if finished then
+   finished=false
+   mp.remove_key_binding('island-replay')
+   dismiss()
+  end
+  return
+ end
+ if finished then return end
+ finished=true
+ dismiss()
+ mp.add_forced_key_binding('SPACE','island-replay',replay)
+ mp.set_property_bool('fullscreen',false)
+ mp.set_property_bool('window-maximized',false)
+ mp.add_timeout(0.2,function()
+  if not finished or bool('fullscreen') or bool('window-maximized') then return end
+  local w,h=num('dwidth',0),num('dheight',0)
+  if w>0 and h>0 then
+   mp.set_property_number('current-window-scale',min(960/w,540/h))
+  end
+ end)
+end
+local function check_end()
+ finish_state(nil,bool('eof-reached'))
+end
+local loaded,artKey,artText=false
+local function tracks()
+ if not loaded then return end
+ local v=mp.get_property_native('current-tracks/video')
+ local audio=mp.get_property_native('current-tracks/audio')
+ cover=v and v.albumart or false
+ music=audio~=nil and (not v or cover)
+ if music and not v and get('force-window')=='no' then
+  mp.set_property('file-local-options/force-window','yes')
+ end
+ artKey=nil
+end
+mp.register_event('file-loaded',function()
+ loaded=true
+ tracks()
+ if music or mp.get_property_native('current-tracks/video') then
+  if get('keep-open')=='no' then mp.set_property('file-local-options/keep-open','yes') end
+ end
+end)
+mp.observe_property('vid','native',tracks)
+mp.observe_property('aid','native',tracks)
+mp.register_event('end-file',function()
+ loaded,music,cover=false,false,false
+ finish_state(nil,false)
+end)
+-- Cache the static artwork separately from the moving progress indicator.
+local function artwork(sw,sh)
+ local title=get('metadata/by-key/title') or get('media-title') or get('filename','')
+ local artist=get('metadata/by-key/artist','')
+ local key=table.concat({sw,sh,S,title,artist},'\0')
+ if key==artKey then A.text=artText;return end
+ local x=math.floor(sw/2)
+ local fs=Y<175 and 15 or 20
+ local subtitle=artist~='' and Y>=92
+ local textHeight=fs+10+(subtitle and 25 or 0)
+ local r=math.floor(min(105,sw*.26,(Y-textHeight-48)/2))
+ local ty=math.floor((Y-textHeight+fs)/2)
+ box(0,0,sw,sh,0,'1B1715',0)
+ if r>=26 then
+  local y=math.floor((Y-textHeight-18)/2)
+  dot(x,y+3,r+2,'0C0A09')
+  dot(x,y,r,'494442')
+  dot(x,y,r-1,'272322')
+  for i=1,7 do dot(x,y,r*(.98-i*.075),i%2==1 and '302C2A' or '242120') end
+  dot(x,y,r*.36,hot)
+  dot(x,y,max(2,r*.055),'1B1715')
+  ty=y+r+20+fs/2
+ end
+ if Y>=38 then label(x,ty,fitted(title,(sw-32)*13/fs),fs,white,5,true) end
+ if subtitle then label(x,ty+fs+7,fitted(artist,sw-36),13,muted) end
+ artKey,artText=key,A.text
+end
+for _,property in ipairs({'eof-reached','pause','seeking'}) do
+ mp.observe_property(property,'bool',check_end)
 end
 local function draw()
  local w,h=mp.get_osd_size()
@@ -343,8 +453,8 @@ local function draw()
  -- Only the bottom strip can wake the controls. Keep a little extra
  -- room above the seek bar while it is already visible.
  local zone=active and 12 or 0
- local near=inside(X,Y-zone,W,sh-Y+zone)
- if drag or menu or near then
+ local near=inside(0,Y-zone,sw,sh-Y+zone)
+ if music or finished or drag or menu or near then
   awaySince=nil
  else
   if not active then return end
@@ -352,8 +462,9 @@ local function draw()
   if mp.get_time()-awaySince>=0.18 then hide();return end
  end
  A=ass.ass_new(); buttons={}
+ if music and not cover then artwork(sw,sh) end
  local mid=X+W/2
- local dur=num('duration',0);local now=num('time-pos',0)
+ local dur=num('duration',0);local now=finished and dur or num('time-pos',0)
  local sx,sy,sl=X+28,Y+(compact and 12 or 16),W-56
  local pos=dur>0 and clamp(now/dur,0,1) or 0
  if drag and drag.id=='seek' then pos=clamp((mx-sx)/sl,0,1);now=pos*dur end
@@ -424,7 +535,7 @@ local function draw()
   local px=clamp(mx,50,sw-50)
   local tw=long and 94 or 68
   box(px-tw/2,Y-36,tw,28,10,'212429',8);label(px,Y-22,time(sec),13,white)
-  if thumb and not thumb.disabled and (thumb.width or 0)>0 and Y*S>thumb.height+50*S then
+  if not music and thumb and not thumb.disabled and (thumb.width or 0)>0 and Y*S>thumb.height+50*S then
    local ax=math.floor(clamp(px*S-thumb.width/2,0,w-thumb.width))
    local ay=math.floor((Y-42)*S-thumb.height)
    local key=ax..':'..ay..':'..math.floor(sec*10)
@@ -444,6 +555,7 @@ local function draw()
  end
 end
 control=function(id)
+ if id=='play' and finished then replay();return end
  if id=='speed' or id=='cc' or id=='list' or id=='more' then open(id);return end
  if menu then close() end
  if id=='mute' then mp.commandv('cycle','mute')
@@ -487,6 +599,7 @@ end
 mp.set_key_bindings({{'mbtn_left',up,down},{'mbtn_left_dbl',function() end},
  {'wheel_up',function() wheel(1) end},{'wheel_down',function() wheel(-1) end}},'island-bar','force')
 local function moved()
+ outside=false
  if menu then menu.focus=nil end
  if mp.get_time()<blockedUntil then return end
  if drag then cursor();adjust(false) end
@@ -495,10 +608,10 @@ local function moved()
   if viewportH and y>=viewportH-160 then draw() end
  end
 end
-mp.set_key_bindings({{'mouse_move',moved},{'mouse_leave',dismiss}},'island-move','force')
+mp.set_key_bindings({{'mouse_move',moved},{'mouse_leave',leave}},'island-move','force')
 mp.enable_key_bindings('island-move','allow-vo-dragging+allow-hide-cursor')
 local function dimensions(_,d)
- if not d or not d.w or not d.h then dismiss();return end
+ if not d or not d.w or not d.h then leave();return end
  if d.w==viewportW and d.h==viewportH then return end
  viewportW,viewportH=d.w,d.h
  resizing()
@@ -512,6 +625,6 @@ mp.register_event('file-loaded',dismiss)
 mp.register_event('end-file',dismiss)
 local refresh
 refresh=mp.add_periodic_timer(1/30,function()
- if active then draw() end
+ if active or finished or music then draw() end
  refresh.timeout=menu and (menu.closing or phase(menu)<1) and 1/60 or 1/30
 end)
